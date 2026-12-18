@@ -219,6 +219,8 @@ struct txntable {
 };
 
 #define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
+#define CHTA_SPIKE_NBITS_V25 "1836f9bf"
+#define CHTA_NORMAL_NBITS_DEFAULT "1d00ffff"
 #define CHTA_CHEETAH_NTIME_OFFSET 241
 #define CHTA_CHEETAH_MIN_AGE 211
 #define CHTA_STORM_MAX_DIFF 64.0
@@ -285,6 +287,7 @@ struct stratifier_data {
 	char lasthash[68];
 	char lastswaphash[68];
 	char cheetah_bits[12];     /* compact nBits of CHTA 0.002 difficulty, learned from chain */
+	char normal_bits[12];      /* last observed non-special CHTA nBits */
 
 	ckmsgq_t *updateq;	// Generator base work updates
 	ckmsgq_t *ssends;	// Stratum sends
@@ -891,6 +894,47 @@ static void wb_set_network_diff(workbase_t *wb)
 	wb->cheetah_mode = (wb->network_diff > 0 && wb->network_diff < 1.0);
 }
 
+static void chta_rebuild_header(workbase_t *wb)
+{
+	char header[270] = {};
+
+	snprintf(header, 270, "%s%s%s%s%s%s%s",
+		 wb->bbversion, wb->prevhash,
+		 "0000000000000000000000000000000000000000000000000000000000000000",
+		 wb->ntime, wb->nbit,
+		 "00000000", workpadding);
+	header[224] = 0;
+	hex2bin(wb->headerbin, header, 112);
+}
+
+static bool chta_is_special_nbits(const char *nbits)
+{
+	return !safecmp(nbits, CHTA_CHEETAH_NBITS_V25) ||
+	       !safecmp(nbits, CHTA_SPIKE_NBITS_V25);
+}
+
+static void chta_remove_spike_nbits(workbase_t *wb, sdata_t *sdata)
+{
+	if (safecmp(wb->nbit, CHTA_SPIKE_NBITS_V25))
+		return;
+
+	if (wb->prev_block_bits[0] &&
+	    safecmp(wb->prev_block_bits, CHTA_CHEETAH_NBITS_V25) &&
+	    safecmp(wb->prev_block_bits, CHTA_SPIKE_NBITS_V25))
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 "%s", wb->prev_block_bits);
+
+	if (!sdata->normal_bits[0])
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 CHTA_NORMAL_NBITS_DEFAULT);
+
+	LOGWARNING("CHTA: replacing spike nBits %s with normal nBits %s",
+		   wb->nbit, sdata->normal_bits);
+	snprintf(wb->nbit, 9, "%s", sdata->normal_bits);
+	chta_rebuild_header(wb);
+	wb_set_network_diff(wb);
+}
+
 static bool chta_v25_timestamp_is_normal(uint32_t grandparent_time,
 					 uint32_t parent_time,
 					 uint32_t candidate_time,
@@ -993,6 +1037,14 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	/* Stats network_diff is not protected by lock but is not a critical
 	 * value */
 	wb_set_network_diff(wb);
+	if (!ckp->proxy)
+		chta_remove_spike_nbits(wb, sdata);
+	if (!ckp->proxy && wb->network_diff >= 1.0 &&
+	    wb->network_diff <= CHTA_STORM_MAX_DIFF &&
+	    !chta_is_special_nbits(wb->nbit)) {
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 "%s", wb->nbit);
+	}
 
 	/* CHTA storm/reset optimization: low-difficulty normal templates use
 	 * a 27-29 second future timestamp only when the v2.5 timestamp rules
@@ -1027,11 +1079,11 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 		}
 	}
 
-	/	* Apply the override when not already a cheetah workbase, we know the
-	* cheetah nBits, and the parent is old enough that parent+241 is a
-	* legal future timestamp. The node rejects nTime > adjusted_time + 30,
-	* and nTime = parent+241, so the minimum safe local age is 212 (29
-	* seconds future). */
+	/* Apply the override when not already a cheetah workbase, we know the
+	 * cheetah nBits, and the parent is old enough that parent+241 is a
+	 * legal future timestamp. The node rejects nTime > adjusted_time + 30,
+	 * and nTime = parent+241, so the minimum safe local age is 212 (29
+	 * seconds future). */
 	if (!ckp->proxy && !wb->storm_mode && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
 	    wb->prev_block_time) {
 		time_t now = time(NULL);
@@ -9375,6 +9427,8 @@ void *stratifier(void *arg)
 	 * the learning logic in add_base updates it if the chain ever changes. */
 	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits),
 		 CHTA_CHEETAH_NBITS_V25);
+	snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+		 CHTA_NORMAL_NBITS_DEFAULT);
 
 	/* Wait for the generator to have something for us */
 	while (!ckp->proxy && !ckp->generator_ready)
