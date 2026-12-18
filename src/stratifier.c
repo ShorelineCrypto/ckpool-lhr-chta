@@ -218,6 +218,8 @@ struct txntable {
 	bool seen;
 };
 
+#define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
+
 #define ID_AUTH 0
 #define ID_WORKINFO 1
 #define ID_AGEWORKINFO 2
@@ -276,7 +278,7 @@ struct stratifier_data {
 	int session_id;
 	char lasthash[68];
 	char lastswaphash[68];
-	char cheetah_bits[12];     /* compact nBits of CHTA 0.0025 difficulty, learned from chain */
+	char cheetah_bits[12];     /* compact nBits of CHTA 0.002 difficulty, learned from chain */
 
 	ckmsgq_t *updateq;	// Generator base work updates
 	ckmsgq_t *ssends;	// Stratum sends
@@ -875,7 +877,7 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
  * pool mode but unique to each subproxy in proxy mode */
 /* Derive network_diff from the nBits field in the block header.  The nBits
  * field sits at byte offset 72 of the 80-byte Bitcoin-family packed header.
- * CHTA legitimately uses sub-1 difficulties (0.0025 cheetah blocks) so the
+ * CHTA legitimately uses sub-1 difficulties (0.002 cheetah blocks) so the
  * value is never clamped; any sub-1 result marks a cheetah workbase. */
 static void wb_set_network_diff(workbase_t *wb)
 {
@@ -898,13 +900,13 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 
 	/* CHTA cheetah-mode override.
 	 *
-	 * CHTA's randomSpike DAA grants 0.0025 difficulty (nCheetah) to any
+	 * CHTA's randomSpike DAA grants 0.002 difficulty (nCheetah) to any
 	 * block whose nTime exceeds its parent's nTime by >240s. Other miners
 	 * exploit this by setting nTime = parent_nTime + 241. The node caps
 	 * block timestamps at adjusted_time + 30s, so this is only legal once
 	 * real time has caught up to parent_nTime + ~211s.
 	 *
-	 * ckpool's GBT, using real curtime, almost never sees 0.0025 naturally
+	 * ckpool's GBT, using real curtime, almost never sees 0.002 naturally
 	 * (the chain rarely stalls a full 240s), so we replicate the trick:
 	 * learn the cheetah nBits from observed easy blocks, then when the
 	 * parent is old enough, override nTime and nBit to mine an easy block. */
@@ -4750,7 +4752,7 @@ static void *blockupdate(void *arg)
 }
 
 /* CHTA: poll GBT aggressively once block-age enters the 220-260s window so
- * we catch the 0.0025 cheetah difficulty the moment it opens. */
+ * we catch the 0.002 cheetah difficulty the moment it opens. */
 static void *cheetahwatch(void *arg)
 {
 	ckpool_t *ckp = (ckpool_t *)arg;
@@ -6014,7 +6016,7 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 
 	/* Optimal rate product is 1.0 (≈1 share/sec), allow some hysteresis.
 	 * CHTA uses a faster share cadence than stock (3.33s) so that when a
-	 * cheetah window opens, a miner's next share — which wins the 0.0025
+	 * cheetah window opens, a miner's next share — which wins the 0.002
 	 * block — lands within ~1s instead of up to ~3s, improving the race. */
 	if (drr > 0.5 && drr < 1.33)
 		return;
@@ -6042,7 +6044,7 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 		optimal = MIN(optimal, normalize_pool_diff_floor(ckp->maxdiff));
 
 	/* Set to lower of optimal and network_diff, but skip the cap in cheetah
-	 * mode: 0.0025 network_diff would otherwise force miners to submit at
+	 * mode: 0.002 network_diff would otherwise force miners to submit at
 	 * an absurd rate; their hashrate-derived optimal is the right limit. */
 	if (!cheetah_mode)
 		optimal = MIN(optimal, network_diff);
@@ -9245,10 +9247,11 @@ void *stratifier(void *arg)
 	sdata->verbose = true;
 
 	/* CHTA: seed the cheetah nBits with the known constant for the current
-	 * fork era (nCheetah = powLimit * 400 = diff 0.0025). The cache lets the
+	 * fork era (nCheetah = powLimit * 500 = diff 0.002). The cache lets the
 	 * override fire even before we observe a cheetah block as a GBT parent;
 	 * the learning logic in add_base updates it if the chain ever changes. */
-	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits), "1e018fff");
+	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits),
+		 CHTA_CHEETAH_NBITS_V25);
 
 	/* Wait for the generator to have something for us */
 	while (!ckp->proxy && !ckp->generator_ready)

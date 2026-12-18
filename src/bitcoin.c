@@ -215,7 +215,7 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 
 	/* CHTA: fetch the parent block's timestamp and nBits. The stratifier
 	 * uses prev_block_time to decide when an inflated ntime (parent+241)
-	 * legally unlocks the 0.0025 cheetah difficulty, and prev_block_bits
+	 * legally unlocks the 0.002 cheetah difficulty, and prev_block_bits
 	 * to learn the cheetah nBits value from observed easy blocks. */
 	{
 		char blk_req[320];
