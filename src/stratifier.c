@@ -221,6 +221,10 @@ struct txntable {
 #define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
 #define CHTA_CHEETAH_NTIME_OFFSET 241
 #define CHTA_CHEETAH_MIN_AGE 212
+#define CHTA_STORM_MAX_DIFF 64.0
+#define CHTA_STORM_MIN_FUTURE 27
+#define CHTA_STORM_MAX_FUTURE 29
+#define CHTA_CHEETAH_TARGET_SPACING 120
 
 #define ID_AUTH 0
 #define ID_WORKINFO 1
@@ -887,6 +891,70 @@ static void wb_set_network_diff(workbase_t *wb)
 	wb->cheetah_mode = (wb->network_diff > 0 && wb->network_diff < 1.0);
 }
 
+static bool chta_v25_timestamp_is_normal(uint32_t grandparent_time,
+					 uint32_t parent_time,
+					 uint32_t candidate_time,
+					 int height)
+{
+	int64_t delta = (int64_t)candidate_time - (int64_t)parent_time;
+	int64_t sum;
+
+	if (delta > CHTA_CHEETAH_TARGET_SPACING * 2)
+		return false;
+	if (delta > 80 || delta < -80)
+		return true;
+
+	sum = (int64_t)grandparent_time + (int64_t)candidate_time + height;
+	if (delta > 60 || delta < -60)
+		return sum % 8 != 0;
+	if (delta > 20 || delta < -20)
+		return sum % 4 != 0;
+	if (delta > 1 || delta < -1)
+		return sum % 2 == 0;
+	return sum % 4 == 0;
+}
+
+static bool apply_storm_override(workbase_t *wb)
+{
+	char header[270] = {};
+	time_t now = time(NULL);
+	uint32_t candidate;
+	int offset;
+
+	if (wb->storm_mode || wb->cheetah_mode ||
+	    wb->network_diff < 1.0 || wb->network_diff > CHTA_STORM_MAX_DIFF ||
+	    !wb->prev_block_time || !wb->prev_grandparent_time)
+		return false;
+
+	for (offset = CHTA_STORM_MIN_FUTURE;
+	     offset <= CHTA_STORM_MAX_FUTURE; offset++) {
+		candidate = (uint32_t)((int64_t)now + offset);
+		if (!chta_v25_timestamp_is_normal(wb->prev_grandparent_time,
+						  wb->prev_block_time,
+						  candidate, wb->height))
+			continue;
+
+		snprintf(wb->ntime, 9, "%08x", candidate);
+		wb->ntime32 = candidate;
+		snprintf(header, 270, "%s%s%s%s%s%s%s",
+			 wb->bbversion, wb->prevhash,
+			 "0000000000000000000000000000000000000000000000000000000000000000",
+			 wb->ntime, wb->nbit,
+			 "00000000", workpadding);
+		header[224] = 0;
+		hex2bin(wb->headerbin, header, 112);
+		wb_set_network_diff(wb);
+		if (!wb->cheetah_mode &&
+		    wb->network_diff >= 1.0 &&
+		    wb->network_diff <= CHTA_STORM_MAX_DIFF) {
+			wb->storm_mode = true;
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static bool apply_cheetah_override(workbase_t *wb, const char *cheetah_bits)
 {
 	char header[270] = {};
@@ -924,6 +992,12 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	 * value */
 	wb_set_network_diff(wb);
 
+	/* CHTA storm/reset optimization: low-difficulty normal templates use
+	 * a 27-29 second future timestamp only when the v2.5 timestamp rules
+	 * predict normal difficulty for that candidate. */
+	if (!ckp->proxy)
+		apply_storm_override(wb);
+
 	/* CHTA cheetah-mode override.
 	 *
 	 * CHTA's randomSpike DAA grants 0.002 difficulty (nCheetah) to any
@@ -956,7 +1030,7 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	* legal future timestamp. The node rejects nTime > adjusted_time + 30,
 	* and nTime = parent+241, so the minimum safe local age is 212 (29
 	* seconds future). */
-	if (!ckp->proxy && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
+	if (!ckp->proxy && !wb->storm_mode && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
 	    wb->prev_block_time) {
 		time_t now = time(NULL);
 		uint32_t cheetah_ntime = wb->prev_block_time + CHTA_CHEETAH_NTIME_OFFSET;
@@ -6608,7 +6682,13 @@ static json_t *parse_submit(stratum_instance_t *client, json_t *json_msg,
 	}
 no_stale:
 	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
+	if (wb->storm_mode) {
+		if (ntime32 != wb->ntime32) {
+			err = SE_NTIME_INVALID;
+			*err_val = JSON_ERR(err);
+			goto out_put;
+		}
+	} else if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
 		err = SE_NTIME_INVALID;
 		*err_val = JSON_ERR(err);
 		goto out_put;
