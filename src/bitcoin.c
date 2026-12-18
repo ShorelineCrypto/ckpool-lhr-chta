@@ -196,8 +196,10 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	gbt->version = version;
 
 	gbt->curtime = curtime;
-
-	snprintf(gbt->ntime, 9, "%08x", curtime);
+	/* CHTA pools benefit from templates timestamped 30 seconds ahead.
+	 * The 30-second rule rejects timestamps strictly over adjusted time
+	 * plus 30 seconds, so exact synchronization is essential. */
+	snprintf(gbt->ntime, 9, "%08x", (uint32_t)curtime + 30);
 	json_object_set_new_nocheck(gbt->json, "ntime", json_string_nocheck(gbt->ntime));
 	sscanf(gbt->ntime, "%x", &gbt->ntime32);
 
@@ -215,8 +217,9 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 
 	/* CHTA: fetch the parent block's timestamp and nBits. The stratifier
 	 * uses prev_block_time to decide when an inflated ntime (parent+241)
-	 * legally unlocks the 0.0025 cheetah difficulty, and prev_block_bits
-	 * to learn the cheetah nBits value from observed easy blocks. */
+	 * legally unlocks the 0.002 cheetah difficulty, prev_block_bits
+	 * to learn the cheetah nBits value from observed easy blocks, and
+	 * prev_grandparent_time for reset/storm timestamp candidate checks. */
 	{
 		char blk_req[320];
 		json_t *blk_val;
@@ -229,13 +232,35 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 			json_t *blk_res = json_object_get(blk_val, "result");
 
 			if (blk_res) {
-				const char *pbits;
+				const char *pbits, *prev_hash;
 
 				gbt->prev_block_time = (uint32_t)json_integer_value(
 					json_object_get(blk_res, "time"));
 				pbits = json_string_value(json_object_get(blk_res, "bits"));
 				if (pbits)
 					snprintf(gbt->prev_block_bits, 9, "%s", pbits);
+				prev_hash = json_string_value(json_object_get(blk_res,
+									 "previousblockhash"));
+				if (prev_hash) {
+					char grandparent_req[320];
+					json_t *grandparent_val;
+
+					snprintf(grandparent_req, sizeof(grandparent_req),
+						 "{\"id\":\"ckpool\",\"method\":\"getblockheader\","
+						 "\"params\":[\"%s\"]}", prev_hash);
+					grandparent_val = json_rpc_call(cs, grandparent_req);
+					if (grandparent_val) {
+						json_t *grandparent_res =
+							json_object_get(grandparent_val, "result");
+
+						if (grandparent_res)
+							gbt->prev_grandparent_time =
+								(uint32_t)json_integer_value(
+									json_object_get(grandparent_res,
+											"time"));
+						json_decref(grandparent_val);
+					}
+				}
 			}
 			json_decref(blk_val);
 		}

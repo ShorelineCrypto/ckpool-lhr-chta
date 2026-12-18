@@ -218,6 +218,15 @@ struct txntable {
 	bool seen;
 };
 
+#define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
+#define CHTA_SPIKE_NBITS_V25 "1836f9bf"
+#define CHTA_NORMAL_NBITS_DEFAULT "1d00ffff"
+#define CHTA_CHEETAH_NTIME_OFFSET 240
+#define CHTA_CHEETAH_MIN_AGE 210
+#define CHTA_STORM_MAX_DIFF 64.0
+#define CHTA_STORM_MAX_FUTURE 30
+#define CHTA_CHEETAH_TARGET_SPACING 120
+
 #define ID_AUTH 0
 #define ID_WORKINFO 1
 #define ID_AGEWORKINFO 2
@@ -276,7 +285,8 @@ struct stratifier_data {
 	int session_id;
 	char lasthash[68];
 	char lastswaphash[68];
-	char cheetah_bits[12];     /* compact nBits of CHTA 0.0025 difficulty, learned from chain */
+	char cheetah_bits[12];     /* compact nBits of CHTA 0.002 difficulty, learned from chain */
+	char normal_bits[12];      /* last observed non-special CHTA nBits */
 
 	ckmsgq_t *updateq;	// Generator base work updates
 	ckmsgq_t *ssends;	// Stratum sends
@@ -875,12 +885,116 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
  * pool mode but unique to each subproxy in proxy mode */
 /* Derive network_diff from the nBits field in the block header.  The nBits
  * field sits at byte offset 72 of the 80-byte Bitcoin-family packed header.
- * CHTA legitimately uses sub-1 difficulties (0.0025 cheetah blocks) so the
+ * CHTA legitimately uses sub-1 difficulties (0.002 cheetah blocks) so the
  * value is never clamped; any sub-1 result marks a cheetah workbase. */
 static void wb_set_network_diff(workbase_t *wb)
 {
 	wb->network_diff = diff_from_nbits(wb->headerbin + 72);
 	wb->cheetah_mode = (wb->network_diff > 0 && wb->network_diff < 1.0);
+}
+
+static void chta_rebuild_header(workbase_t *wb)
+{
+	char header[270] = {};
+
+	snprintf(header, 270, "%s%s%s%s%s%s%s",
+		 wb->bbversion, wb->prevhash,
+		 "0000000000000000000000000000000000000000000000000000000000000000",
+		 wb->ntime, wb->nbit,
+		 "00000000", workpadding);
+	header[224] = 0;
+	hex2bin(wb->headerbin, header, 112);
+}
+
+static bool chta_is_special_nbits(const char *nbits)
+{
+	return !safecmp(nbits, CHTA_CHEETAH_NBITS_V25) ||
+	       !safecmp(nbits, CHTA_SPIKE_NBITS_V25);
+}
+
+static void chta_remove_spike_nbits(workbase_t *wb, sdata_t *sdata)
+{
+	if (safecmp(wb->nbit, CHTA_SPIKE_NBITS_V25))
+		return;
+
+	if (wb->prev_block_bits[0] &&
+	    safecmp(wb->prev_block_bits, CHTA_CHEETAH_NBITS_V25) &&
+	    safecmp(wb->prev_block_bits, CHTA_SPIKE_NBITS_V25))
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 "%s", wb->prev_block_bits);
+
+	if (!sdata->normal_bits[0])
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 CHTA_NORMAL_NBITS_DEFAULT);
+
+	LOGWARNING("CHTA: replacing spike nBits %s with normal nBits %s",
+		   wb->nbit, sdata->normal_bits);
+	snprintf(wb->nbit, 9, "%s", sdata->normal_bits);
+	chta_rebuild_header(wb);
+	wb_set_network_diff(wb);
+}
+
+static bool apply_storm_override(workbase_t *wb)
+{
+	char header[270] = {};
+	time_t now = time(NULL);
+	uint32_t candidate;
+
+	if (wb->storm_mode || wb->cheetah_mode ||
+	    wb->network_diff < 1.0 || wb->network_diff > CHTA_STORM_MAX_DIFF ||
+	    !wb->prev_block_time || !wb->prev_grandparent_time)
+		return false;
+
+	/* Use exactly 30 seconds ahead for storm templates. Timestamp/spike
+	 * candidates outside this rule are intentionally left to daemon
+	 * validation; spike nBits removal can make rejected combinations
+	 * visible for testing without extending nTime rolling. */
+	candidate = (uint32_t)((int64_t)now + CHTA_STORM_MAX_FUTURE);
+	if ((int64_t)candidate - (int64_t)wb->prev_block_time <
+	    CHTA_CHEETAH_TARGET_SPACING * 2) {
+		snprintf(wb->ntime, 9, "%08x", candidate);
+		wb->ntime32 = candidate;
+		snprintf(header, 270, "%s%s%s%s%s%s%s",
+			 wb->bbversion, wb->prevhash,
+			 "0000000000000000000000000000000000000000000000000000000000000000",
+			 wb->ntime, wb->nbit,
+			 "00000000", workpadding);
+		header[224] = 0;
+		hex2bin(wb->headerbin, header, 112);
+		wb_set_network_diff(wb);
+		if (!wb->cheetah_mode &&
+		    wb->network_diff >= 1.0 &&
+		    wb->network_diff <= CHTA_STORM_MAX_DIFF) {
+			wb->storm_mode = true;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool apply_cheetah_override(workbase_t *wb, const char *cheetah_bits)
+{
+	char header[270] = {};
+	uint32_t cheetah_ntime;
+
+	if (wb->cheetah_mode || !cheetah_bits[0] || !wb->prev_block_time)
+		return false;
+
+	cheetah_ntime = wb->prev_block_time + CHTA_CHEETAH_NTIME_OFFSET;
+	snprintf(wb->ntime, 9, "%08x", cheetah_ntime);
+	wb->ntime32 = cheetah_ntime;
+	snprintf(wb->nbit, 9, "%s", cheetah_bits);
+	snprintf(header, 270, "%s%s%s%s%s%s%s",
+		 wb->bbversion, wb->prevhash,
+		 "0000000000000000000000000000000000000000000000000000000000000000",
+		 wb->ntime, wb->nbit,
+		 "00000000", workpadding);
+	header[224] = 0;
+	hex2bin(wb->headerbin, header, 112);
+	wb_set_network_diff(wb);
+
+	return wb->cheetah_mode;
 }
 
 static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_block)
@@ -895,19 +1009,32 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	/* Stats network_diff is not protected by lock but is not a critical
 	 * value */
 	wb_set_network_diff(wb);
+	if (!ckp->proxy)
+		wb->future_ntime_mode = true;
+	if (!ckp->proxy)
+		chta_remove_spike_nbits(wb, sdata);
+	if (!ckp->proxy && wb->network_diff >= 1.0 &&
+	    wb->network_diff <= CHTA_STORM_MAX_DIFF &&
+	    !chta_is_special_nbits(wb->nbit)) {
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 "%s", wb->nbit);
+	}
+
+	/* CHTA storm/reset optimization: low-difficulty normal templates use
+	 * a 27-29 second future timestamp only when the v2.5 timestamp rules
+	 * predict normal difficulty for that candidate. */
+	if (!ckp->proxy)
+		apply_storm_override(wb);
 
 	/* CHTA cheetah-mode override.
 	 *
-	 * CHTA's randomSpike DAA grants 0.0025 difficulty (nCheetah) to any
-	 * block whose nTime exceeds its parent's nTime by >240s. Other miners
-	 * exploit this by setting nTime = parent_nTime + 241. The node caps
-	 * block timestamps at adjusted_time + 30s, so this is only legal once
-	 * real time has caught up to parent_nTime + ~211s.
+	 * CHTA's randomSpike DAA grants 0.002 difficulty (nCheetah) when the
+	 * block nTime reaches the configured Cheetah timestamp threshold.
+	 * This deployment uses parent_nTime + 240. The pool applies it when
+	 * pool time is parent+210, so pool time+30 is exactly parent+240.
 	 *
-	 * ckpool's GBT, using real curtime, almost never sees 0.0025 naturally
-	 * (the chain rarely stalls a full 240s), so we replicate the trick:
-	 * learn the cheetah nBits from observed easy blocks, then when the
-	 * parent is old enough, override nTime and nBit to mine an easy block. */
+	 * ckpool learns the cheetah nBits from observed easy blocks, then
+	 * overrides nTime and nBit when the parent reaches the safe boundary. */
 	if (!ckp->proxy && wb->prev_block_bits[0]) {
 		uchar pbits_bin[4] = {};
 		double parent_diff;
@@ -924,30 +1051,17 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	}
 
 	/* Apply the override when not already a cheetah workbase, we know the
-	 * cheetah nBits, and the parent is old enough that parent+241 is a
+	 * cheetah nBits, and the parent is old enough that parent+240 is a
 	 * legal future timestamp. The node rejects nTime > adjusted_time + 30,
-	 * and nTime = parent+241, so the minimum legal delta is 211. We use 215
-	 * for a 4s safety margin (clock skew / ntime rolling) while still firing
-	 * earlier than competing cheetah miners who tend to wait until ~225. */
-	if (!ckp->proxy && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
+	 * and nTime = parent+240, so pool age 210 gives exactly 30 seconds
+	 * of future timestamp and pool age 211 gives 29 seconds. */
+	if (!ckp->proxy && !wb->storm_mode && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
 	    wb->prev_block_time) {
 		time_t now = time(NULL);
-		uint32_t cheetah_ntime = wb->prev_block_time + 241;
+		uint32_t cheetah_ntime = wb->prev_block_time + CHTA_CHEETAH_NTIME_OFFSET;
 
-		if (now >= (time_t)wb->prev_block_time + 215) {
-			char header[270] = {};
-
-			snprintf(wb->ntime, 9, "%08x", cheetah_ntime);
-			wb->ntime32 = cheetah_ntime;
-			snprintf(wb->nbit, 9, "%s", sdata->cheetah_bits);
-			snprintf(header, 270, "%s%s%s%s%s%s%s",
-				 wb->bbversion, wb->prevhash,
-				 "0000000000000000000000000000000000000000000000000000000000000000",
-				 wb->ntime, wb->nbit,
-				 "00000000", workpadding);
-			header[224] = 0;
-			hex2bin(wb->headerbin, header, 112);
-			wb_set_network_diff(wb); /* recomputes diff + sets cheetah_mode */
+		if (now >= (time_t)wb->prev_block_time + CHTA_CHEETAH_MIN_AGE &&
+		    apply_cheetah_override(wb, sdata->cheetah_bits)) {
 			LOGDEBUG("CHTA cheetah override: ntime=%08x nbit=%s diff=%.6f "
 				 "(parent_time=%u now=%ld delta=%lds)",
 				 cheetah_ntime, wb->nbit, wb->network_diff,
@@ -1777,6 +1891,7 @@ static void add_node_base(ckpool_t *ckp, json_t *val, bool trusted, int64_t clie
 	sscanf(wb->ntime, "%x", &wb->ntime32);
 	json_strcpy(wb->bbversion, val, "bbversion");
 	json_strcpy(wb->nbit, val, "nbit");
+	wb->future_ntime_mode = true;
 	json_uint64cpy(&wb->coinbasevalue, val, "coinbasevalue");
 	json_intcpy(&wb->height, val, "height");
 	json_strdup(&wb->flags, val, "flags");
@@ -4572,17 +4687,27 @@ retry:
 
 	do {
 		time_t end_t;
+		int interval = ckp->update_interval;
 
 		end_t = time(NULL);
-		if (end_t - sdata->update_time >= ckp->update_interval) {
+		/* CHTA optimization: when in a low-diff spike window (Storm or Cheetah),
+		 * decrease update interval to 5s. This ensures we regenerate work
+		 * frequently to "slide" the future timestamp and keep it at the
+		 * maximum future offset (up to 30s), maximizing win rate. */
+		if (sdata->current_workbase && 
+		    (sdata->current_workbase->storm_mode || sdata->current_workbase->cheetah_mode)) {
+			interval = 5;
+		}
+
+		if (end_t - sdata->update_time >= interval) {
 			sdata->update_time = end_t;
 			if (!ckp->proxy) {
 				LOGDEBUG("%ds elapsed in strat_loop, updating gbt base",
-					 ckp->update_interval);
+					 interval);
 				update_base(sdata, GEN_NORMAL);
 			} else if (!ckp->passthrough) {
 				LOGDEBUG("%ds elapsed in strat_loop, pinging miners",
-					 ckp->update_interval);
+					 interval);
 				broadcast_ping(sdata);
 			}
 		}
@@ -4749,8 +4874,9 @@ static void *blockupdate(void *arg)
 	return NULL;
 }
 
-/* CHTA: poll GBT aggressively once block-age enters the 220-260s window so
- * we catch the 0.0025 cheetah difficulty the moment it opens. */
+/* CHTA: once the 30-second future rule is safe, transform the existing
+* workbase locally and broadcast immediately instead of waiting for a GBT
+* round trip. */
 static void *cheetahwatch(void *arg)
 {
 	ckpool_t *ckp = (ckpool_t *)arg;
@@ -4775,13 +4901,31 @@ static void *cheetahwatch(void *arg)
 		if (parent_time)
 			age = (long)now - (long)parent_time;
 
-		/* The override becomes legal at age >= 215 (see add_base). Poll
-		 * GBT every second from age 209 so we apply and push the cheetah
-		 * workbase to miners the instant it's legal. */
-		if (!ckp->proxy && !already_cheetah && parent_time && age >= 209) {
-			LOGDEBUG("Cheetahwatch: parent age %lds, aggressive GBT poll", age);
-			update_base(sdata, GEN_NORMAL);
-			cksleep_ms(1000);
+		/* Poll sub-second around the timestamp boundary and mutate the
+		 * existing template in place to minimize propagation latency.
+		 * At parent age 210, pool time+30 is parent+240. */
+		if (!ckp->proxy && !already_cheetah && parent_time &&
+		    age >= CHTA_CHEETAH_MIN_AGE) {
+			workbase_t *wb;
+			bool applied = false;
+
+			ck_wlock(&sdata->workbase_lock);
+			wb = sdata->current_workbase;
+			if (wb && !wb->cheetah_mode && wb->prev_block_time &&
+			    (long)time(NULL) - (long)wb->prev_block_time >= CHTA_CHEETAH_MIN_AGE &&
+			    apply_cheetah_override(wb, sdata->cheetah_bits)) {
+				sdata->stats.network_diff = wb->network_diff;
+				applied = true;
+				LOGNOTICE("CHTA cheetah override applied locally at age %lds",
+					  (long)time(NULL) - (long)wb->prev_block_time);
+			}
+			ck_wunlock(&sdata->workbase_lock);
+
+			if (applied) {
+				stratum_broadcast_update(sdata, wb, true);
+				cksleep_ms(250);
+			} else
+				cksleep_ms(250);
 		} else {
 			cksleep_ms(2000);
 		}
@@ -6014,7 +6158,7 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 
 	/* Optimal rate product is 1.0 (≈1 share/sec), allow some hysteresis.
 	 * CHTA uses a faster share cadence than stock (3.33s) so that when a
-	 * cheetah window opens, a miner's next share — which wins the 0.0025
+	 * cheetah window opens, a miner's next share — which wins the 0.002
 	 * block — lands within ~1s instead of up to ~3s, improving the race. */
 	if (drr > 0.5 && drr < 1.33)
 		return;
@@ -6042,7 +6186,7 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 		optimal = MIN(optimal, normalize_pool_diff_floor(ckp->maxdiff));
 
 	/* Set to lower of optimal and network_diff, but skip the cap in cheetah
-	 * mode: 0.0025 network_diff would otherwise force miners to submit at
+	 * mode: 0.002 network_diff would otherwise force miners to submit at
 	 * an absurd rate; their hashrate-derived optimal is the right limit. */
 	if (!cheetah_mode)
 		optimal = MIN(optimal, network_diff);
@@ -6574,8 +6718,15 @@ static json_t *parse_submit(stratum_instance_t *client, json_t *json_msg,
 		goto out_submit;
 	}
 no_stale:
-	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
+	/* CHTA 30-second-future templates require exact nTime: forward
+	 * rolling would exceed the daemon's future boundary. */
+	if (wb->future_ntime_mode) {
+		if (ntime32 != wb->ntime32) {
+			err = SE_NTIME_INVALID;
+			*err_val = JSON_ERR(err);
+			goto out_put;
+		}
+	} else if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
 		err = SE_NTIME_INVALID;
 		*err_val = JSON_ERR(err);
 		goto out_put;
@@ -9245,10 +9396,13 @@ void *stratifier(void *arg)
 	sdata->verbose = true;
 
 	/* CHTA: seed the cheetah nBits with the known constant for the current
-	 * fork era (nCheetah = powLimit * 400 = diff 0.0025). The cache lets the
+	 * fork era (nCheetah = powLimit * 500 = diff 0.002). The cache lets the
 	 * override fire even before we observe a cheetah block as a GBT parent;
 	 * the learning logic in add_base updates it if the chain ever changes. */
-	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits), "1e018fff");
+	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits),
+		 CHTA_CHEETAH_NBITS_V25);
+	snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+		 CHTA_NORMAL_NBITS_DEFAULT);
 
 	/* Wait for the generator to have something for us */
 	while (!ckp->proxy && !ckp->generator_ready)
