@@ -221,10 +221,9 @@ struct txntable {
 #define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
 #define CHTA_SPIKE_NBITS_V25 "1836f9bf"
 #define CHTA_NORMAL_NBITS_DEFAULT "1d00ffff"
-#define CHTA_CHEETAH_NTIME_OFFSET 241
-#define CHTA_CHEETAH_MIN_AGE 211
+#define CHTA_CHEETAH_NTIME_OFFSET 240
+#define CHTA_CHEETAH_MIN_AGE 210
 #define CHTA_STORM_MAX_DIFF 64.0
-#define CHTA_STORM_MIN_FUTURE 27
 #define CHTA_STORM_MAX_FUTURE 30
 #define CHTA_CHEETAH_TARGET_SPACING 120
 
@@ -935,51 +934,24 @@ static void chta_remove_spike_nbits(workbase_t *wb, sdata_t *sdata)
 	wb_set_network_diff(wb);
 }
 
-static bool chta_v25_timestamp_is_normal(uint32_t grandparent_time,
-					 uint32_t parent_time,
-					 uint32_t candidate_time,
-					 int height)
-{
-	int64_t delta = (int64_t)candidate_time - (int64_t)parent_time;
-	int64_t sum;
-
-	if (delta > CHTA_CHEETAH_TARGET_SPACING * 2)
-		return false;
-	if (delta > 80 || delta < -80)
-		return true;
-
-	sum = (int64_t)grandparent_time + (int64_t)candidate_time + height;
-	if (delta > 60 || delta < -60)
-		return sum % 8 != 0;
-	if (delta > 20 || delta < -20)
-		return sum % 4 != 0;
-	if (delta > 1 || delta < -1)
-		return sum % 2 == 0;
-	return sum % 4 == 0;
-}
-
 static bool apply_storm_override(workbase_t *wb)
 {
 	char header[270] = {};
 	time_t now = time(NULL);
 	uint32_t candidate;
-	int offset;
 
 	if (wb->storm_mode || wb->cheetah_mode ||
 	    wb->network_diff < 1.0 || wb->network_diff > CHTA_STORM_MAX_DIFF ||
 	    !wb->prev_block_time || !wb->prev_grandparent_time)
 		return false;
 
-	/* Iterate backwards from MAX_FUTURE to MIN_FUTURE to prefer the most
-	 * future valid timestamp, maximizing the low-difficulty spike window. */
-	for (offset = CHTA_STORM_MAX_FUTURE;
-	     offset >= CHTA_STORM_MIN_FUTURE; offset--) {
-		candidate = (uint32_t)((int64_t)now + offset);
-		if (!chta_v25_timestamp_is_normal(wb->prev_grandparent_time,
-						  wb->prev_block_time,
-						  candidate, wb->height))
-			continue;
-
+	/* Use exactly 30 seconds ahead for storm templates. Timestamp/spike
+	 * candidates outside this rule are intentionally left to daemon
+	 * validation; spike nBits removal can make rejected combinations
+	 * visible for testing without extending nTime rolling. */
+	candidate = (uint32_t)((int64_t)now + CHTA_STORM_MAX_FUTURE);
+	if ((int64_t)candidate - (int64_t)wb->prev_block_time <
+	    CHTA_CHEETAH_TARGET_SPACING * 2) {
 		snprintf(wb->ntime, 9, "%08x", candidate);
 		wb->ntime32 = candidate;
 		snprintf(header, 270, "%s%s%s%s%s%s%s",
@@ -1038,6 +1010,8 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	 * value */
 	wb_set_network_diff(wb);
 	if (!ckp->proxy)
+		wb->future_ntime_mode = true;
+	if (!ckp->proxy)
 		chta_remove_spike_nbits(wb, sdata);
 	if (!ckp->proxy && wb->network_diff >= 1.0 &&
 	    wb->network_diff <= CHTA_STORM_MAX_DIFF &&
@@ -1054,16 +1028,13 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 
 	/* CHTA cheetah-mode override.
 	 *
-	 * CHTA's randomSpike DAA grants 0.002 difficulty (nCheetah) to any
-	 * block whose nTime exceeds its parent's nTime by >240s. Other miners
-	 * exploit this by setting nTime = parent_nTime + 241. The node caps
-	 * block timestamps at adjusted_time + 30s, so this is only legal once
-	 * real time has caught up to parent_nTime + ~211s.
+	 * CHTA's randomSpike DAA grants 0.002 difficulty (nCheetah) when the
+	 * block nTime reaches the configured Cheetah timestamp threshold.
+	 * This deployment uses parent_nTime + 240. The pool applies it when
+	 * pool time is parent+210, so pool time+30 is exactly parent+240.
 	 *
-	 * ckpool's GBT, using real curtime, almost never sees 0.002 naturally
-	 * (the chain rarely stalls a full 240s), so we replicate the trick:
-	 * learn the cheetah nBits from observed easy blocks, then when the
-	 * parent is old enough, override nTime and nBit to mine an easy block. */
+	 * ckpool learns the cheetah nBits from observed easy blocks, then
+	 * overrides nTime and nBit when the parent reaches the safe boundary. */
 	if (!ckp->proxy && wb->prev_block_bits[0]) {
 		uchar pbits_bin[4] = {};
 		double parent_diff;
@@ -1080,10 +1051,10 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	}
 
 	/* Apply the override when not already a cheetah workbase, we know the
-	 * cheetah nBits, and the parent is old enough that parent+241 is a
+	 * cheetah nBits, and the parent is old enough that parent+240 is a
 	 * legal future timestamp. The node rejects nTime > adjusted_time + 30,
-	 * and nTime = parent+241, so the minimum safe local age is 212 (29
-	 * seconds future). */
+	 * and nTime = parent+240, so pool age 210 gives exactly 30 seconds
+	 * of future timestamp and pool age 211 gives 29 seconds. */
 	if (!ckp->proxy && !wb->storm_mode && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
 	    wb->prev_block_time) {
 		time_t now = time(NULL);
@@ -1920,6 +1891,7 @@ static void add_node_base(ckpool_t *ckp, json_t *val, bool trusted, int64_t clie
 	sscanf(wb->ntime, "%x", &wb->ntime32);
 	json_strcpy(wb->bbversion, val, "bbversion");
 	json_strcpy(wb->nbit, val, "nbit");
+	wb->future_ntime_mode = true;
 	json_uint64cpy(&wb->coinbasevalue, val, "coinbasevalue");
 	json_intcpy(&wb->height, val, "height");
 	json_strdup(&wb->flags, val, "flags");
@@ -4930,9 +4902,10 @@ static void *cheetahwatch(void *arg)
 			age = (long)now - (long)parent_time;
 
 		/* Poll sub-second around the timestamp boundary and mutate the
-		 * existing template in place to minimize propagation latency. */
+		 * existing template in place to minimize propagation latency.
+		 * At parent age 210, pool time+30 is parent+240. */
 		if (!ckp->proxy && !already_cheetah && parent_time &&
-		    age >= CHTA_CHEETAH_MIN_AGE - 3) {
+		    age >= CHTA_CHEETAH_MIN_AGE) {
 			workbase_t *wb;
 			bool applied = false;
 
@@ -6745,8 +6718,9 @@ static json_t *parse_submit(stratum_instance_t *client, json_t *json_msg,
 		goto out_submit;
 	}
 no_stale:
-	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (wb->storm_mode) {
+	/* CHTA 30-second-future templates require exact nTime: forward
+	 * rolling would exceed the daemon's future boundary. */
+	if (wb->future_ntime_mode) {
 		if (ntime32 != wb->ntime32) {
 			err = SE_NTIME_INVALID;
 			*err_val = JSON_ERR(err);
