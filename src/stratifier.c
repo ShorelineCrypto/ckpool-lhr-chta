@@ -220,10 +220,10 @@ struct txntable {
 
 #define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
 #define CHTA_CHEETAH_NTIME_OFFSET 241
-#define CHTA_CHEETAH_MIN_AGE 212
+#define CHTA_CHEETAH_MIN_AGE 211
 #define CHTA_STORM_MAX_DIFF 64.0
 #define CHTA_STORM_MIN_FUTURE 27
-#define CHTA_STORM_MAX_FUTURE 29
+#define CHTA_STORM_MAX_FUTURE 30
 #define CHTA_CHEETAH_TARGET_SPACING 120
 
 #define ID_AUTH 0
@@ -926,8 +926,10 @@ static bool apply_storm_override(workbase_t *wb)
 	    !wb->prev_block_time || !wb->prev_grandparent_time)
 		return false;
 
-	for (offset = CHTA_STORM_MIN_FUTURE;
-	     offset <= CHTA_STORM_MAX_FUTURE; offset++) {
+	/* Iterate backwards from MAX_FUTURE to MIN_FUTURE to prefer the most
+	 * future valid timestamp, maximizing the low-difficulty spike window. */
+	for (offset = CHTA_STORM_MAX_FUTURE;
+	     offset >= CHTA_STORM_MIN_FUTURE; offset--) {
 		candidate = (uint32_t)((int64_t)now + offset);
 		if (!chta_v25_timestamp_is_normal(wb->prev_grandparent_time,
 						  wb->prev_block_time,
@@ -4661,17 +4663,27 @@ retry:
 
 	do {
 		time_t end_t;
+		int interval = ckp->update_interval;
 
 		end_t = time(NULL);
-		if (end_t - sdata->update_time >= ckp->update_interval) {
+		/* CHTA optimization: when in a low-diff spike window (Storm or Cheetah),
+		 * decrease update interval to 5s. This ensures we regenerate work
+		 * frequently to "slide" the future timestamp and keep it at the
+		 * maximum future offset (up to 30s), maximizing win rate. */
+		if (sdata->current_workbase && 
+		    (sdata->current_workbase->storm_mode || sdata->current_workbase->cheetah_mode)) {
+			interval = 5;
+		}
+
+		if (end_t - sdata->update_time >= interval) {
 			sdata->update_time = end_t;
 			if (!ckp->proxy) {
 				LOGDEBUG("%ds elapsed in strat_loop, updating gbt base",
-					 ckp->update_interval);
+					 interval);
 				update_base(sdata, GEN_NORMAL);
 			} else if (!ckp->passthrough) {
 				LOGDEBUG("%ds elapsed in strat_loop, pinging miners",
-					 ckp->update_interval);
+					 interval);
 				broadcast_ping(sdata);
 			}
 		}
