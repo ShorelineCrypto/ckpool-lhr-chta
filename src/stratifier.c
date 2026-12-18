@@ -219,6 +219,8 @@ struct txntable {
 };
 
 #define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
+#define CHTA_CHEETAH_NTIME_OFFSET 241
+#define CHTA_CHEETAH_MIN_AGE 212
 
 #define ID_AUTH 0
 #define ID_WORKINFO 1
@@ -885,6 +887,30 @@ static void wb_set_network_diff(workbase_t *wb)
 	wb->cheetah_mode = (wb->network_diff > 0 && wb->network_diff < 1.0);
 }
 
+static bool apply_cheetah_override(workbase_t *wb, const char *cheetah_bits)
+{
+	char header[270] = {};
+	uint32_t cheetah_ntime;
+
+	if (wb->cheetah_mode || !cheetah_bits[0] || !wb->prev_block_time)
+		return false;
+
+	cheetah_ntime = wb->prev_block_time + CHTA_CHEETAH_NTIME_OFFSET;
+	snprintf(wb->ntime, 9, "%08x", cheetah_ntime);
+	wb->ntime32 = cheetah_ntime;
+	snprintf(wb->nbit, 9, "%s", cheetah_bits);
+	snprintf(header, 270, "%s%s%s%s%s%s%s",
+		 wb->bbversion, wb->prevhash,
+		 "0000000000000000000000000000000000000000000000000000000000000000",
+		 wb->ntime, wb->nbit,
+		 "00000000", workpadding);
+	header[224] = 0;
+	hex2bin(wb->headerbin, header, 112);
+	wb_set_network_diff(wb);
+
+	return wb->cheetah_mode;
+}
+
 static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_block)
 {
 	sdata_t *ckp_sdata = ckp->sdata;
@@ -925,31 +951,18 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 		}
 	}
 
-	/* Apply the override when not already a cheetah workbase, we know the
-	 * cheetah nBits, and the parent is old enough that parent+241 is a
-	 * legal future timestamp. The node rejects nTime > adjusted_time + 30,
-	 * and nTime = parent+241, so the minimum legal delta is 211. We use 215
-	 * for a 4s safety margin (clock skew / ntime rolling) while still firing
-	 * earlier than competing cheetah miners who tend to wait until ~225. */
+	/	* Apply the override when not already a cheetah workbase, we know the
+	* cheetah nBits, and the parent is old enough that parent+241 is a
+	* legal future timestamp. The node rejects nTime > adjusted_time + 30,
+	* and nTime = parent+241, so the minimum safe local age is 212 (29
+	* seconds future). */
 	if (!ckp->proxy && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
 	    wb->prev_block_time) {
 		time_t now = time(NULL);
-		uint32_t cheetah_ntime = wb->prev_block_time + 241;
+		uint32_t cheetah_ntime = wb->prev_block_time + CHTA_CHEETAH_NTIME_OFFSET;
 
-		if (now >= (time_t)wb->prev_block_time + 215) {
-			char header[270] = {};
-
-			snprintf(wb->ntime, 9, "%08x", cheetah_ntime);
-			wb->ntime32 = cheetah_ntime;
-			snprintf(wb->nbit, 9, "%s", sdata->cheetah_bits);
-			snprintf(header, 270, "%s%s%s%s%s%s%s",
-				 wb->bbversion, wb->prevhash,
-				 "0000000000000000000000000000000000000000000000000000000000000000",
-				 wb->ntime, wb->nbit,
-				 "00000000", workpadding);
-			header[224] = 0;
-			hex2bin(wb->headerbin, header, 112);
-			wb_set_network_diff(wb); /* recomputes diff + sets cheetah_mode */
+		if (now >= (time_t)wb->prev_block_time + CHTA_CHEETAH_MIN_AGE &&
+		    apply_cheetah_override(wb, sdata->cheetah_bits)) {
 			LOGDEBUG("CHTA cheetah override: ntime=%08x nbit=%s diff=%.6f "
 				 "(parent_time=%u now=%ld delta=%lds)",
 				 cheetah_ntime, wb->nbit, wb->network_diff,
@@ -4751,8 +4764,9 @@ static void *blockupdate(void *arg)
 	return NULL;
 }
 
-/* CHTA: poll GBT aggressively once block-age enters the 220-260s window so
- * we catch the 0.002 cheetah difficulty the moment it opens. */
+/* CHTA: once the 30-second future rule is safe, transform the existing
+* workbase locally and broadcast immediately instead of waiting for a GBT
+* round trip. */
 static void *cheetahwatch(void *arg)
 {
 	ckpool_t *ckp = (ckpool_t *)arg;
@@ -4777,13 +4791,30 @@ static void *cheetahwatch(void *arg)
 		if (parent_time)
 			age = (long)now - (long)parent_time;
 
-		/* The override becomes legal at age >= 215 (see add_base). Poll
-		 * GBT every second from age 209 so we apply and push the cheetah
-		 * workbase to miners the instant it's legal. */
-		if (!ckp->proxy && !already_cheetah && parent_time && age >= 209) {
-			LOGDEBUG("Cheetahwatch: parent age %lds, aggressive GBT poll", age);
-			update_base(sdata, GEN_NORMAL);
-			cksleep_ms(1000);
+		/* Poll sub-second around the timestamp boundary and mutate the
+		 * existing template in place to minimize propagation latency. */
+		if (!ckp->proxy && !already_cheetah && parent_time &&
+		    age >= CHTA_CHEETAH_MIN_AGE - 3) {
+			workbase_t *wb;
+			bool applied = false;
+
+			ck_wlock(&sdata->workbase_lock);
+			wb = sdata->current_workbase;
+			if (wb && !wb->cheetah_mode && wb->prev_block_time &&
+			    (long)time(NULL) - (long)wb->prev_block_time >= CHTA_CHEETAH_MIN_AGE &&
+			    apply_cheetah_override(wb, sdata->cheetah_bits)) {
+				sdata->stats.network_diff = wb->network_diff;
+				applied = true;
+				LOGNOTICE("CHTA cheetah override applied locally at age %lds",
+					  (long)time(NULL) - (long)wb->prev_block_time);
+			}
+			ck_wunlock(&sdata->workbase_lock);
+
+			if (applied) {
+				stratum_broadcast_update(sdata, wb, true);
+				cksleep_ms(250);
+			} else
+				cksleep_ms(250);
 		} else {
 			cksleep_ms(2000);
 		}
