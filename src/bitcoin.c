@@ -196,8 +196,10 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	gbt->version = version;
 
 	gbt->curtime = curtime;
-
-	snprintf(gbt->ntime, 9, "%08x", curtime);
+	/* CHTA pools benefit from templates timestamped 30 seconds ahead.
+	 * The 30-second rule rejects timestamps strictly over adjusted time
+	 * plus 30 seconds, so exact synchronization is essential. */
+	snprintf(gbt->ntime, 9, "%08x", (uint32_t)curtime + 30);
 	json_object_set_new_nocheck(gbt->json, "ntime", json_string_nocheck(gbt->ntime));
 	sscanf(gbt->ntime, "%x", &gbt->ntime32);
 
