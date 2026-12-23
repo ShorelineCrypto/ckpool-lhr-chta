@@ -44,7 +44,7 @@ struct genwork {
 	char prev_block_bits[12]; /* compact nBits of the parent block */
 	bool cheetah_mode;        /* true when using CHTA inflated ntime for 0.002 diff */
 	bool storm_mode;          /* true after applying a low-diff storm timestamp */
-	bool future_ntime_mode;   /* CHTA: miners must use the exact 30s-future template nTime */
+	bool future_ntime_mode;   /* CHTA: miners must use the exact forward-future template nTime */
 	char prevhash[68];
 	char ntime[12];
 	uint32_t ntime32;

@@ -224,7 +224,8 @@ struct txntable {
 #define CHTA_CHEETAH_NTIME_OFFSET 240
 #define CHTA_CHEETAH_MIN_AGE 210
 #define CHTA_STORM_MAX_DIFF 64.0
-#define CHTA_STORM_MAX_FUTURE 30
+#define CHTA_STORM_MIN_FUTURE 31
+#define CHTA_STORM_FUTURE_STEPS 4
 #define CHTA_CHEETAH_TARGET_SPACING 120
 
 #define ID_AUTH 0
@@ -287,6 +288,7 @@ struct stratifier_data {
 	char lastswaphash[68];
 	char cheetah_bits[12];     /* compact nBits of CHTA 0.002 difficulty, learned from chain */
 	char normal_bits[12];      /* last observed non-special CHTA nBits */
+	uint64_t storm_ntime_roll; /* next forward nTime offset in the 31-34 second storm cycle */
 
 	ckmsgq_t *updateq;	// Generator base work updates
 	ckmsgq_t *ssends;	// Stratum sends
@@ -934,22 +936,24 @@ static void chta_remove_spike_nbits(workbase_t *wb, sdata_t *sdata)
 	wb_set_network_diff(wb);
 }
 
-static bool apply_storm_override(workbase_t *wb)
+static bool apply_storm_override(workbase_t *wb, sdata_t *sdata)
 {
 	char header[270] = {};
 	time_t now = time(NULL);
 	uint32_t candidate;
+	int future;
 
 	if (wb->storm_mode || wb->cheetah_mode ||
 	    wb->network_diff < 1.0 || wb->network_diff > CHTA_STORM_MAX_DIFF ||
 	    !wb->prev_block_time || !wb->prev_grandparent_time)
 		return false;
 
-	/* Use exactly 30 seconds ahead for storm templates. Timestamp/spike
-	 * candidates outside this rule are intentionally left to daemon
-	 * validation; spike nBits removal can make rejected combinations
-	 * visible for testing without extending nTime rolling. */
-	candidate = (uint32_t)((int64_t)now + CHTA_STORM_MAX_FUTURE);
+	/* Cycle storm templates through 31-34 seconds ahead. These values are
+	 * intentionally forward of the daemon's usual 30-second boundary, so
+	 * acceptance remains dependent on node/daemon timestamp validation. */
+	future = CHTA_STORM_MIN_FUTURE +
+		 (sdata->storm_ntime_roll % CHTA_STORM_FUTURE_STEPS);
+	candidate = (uint32_t)((int64_t)now + future);
 	if ((int64_t)candidate - (int64_t)wb->prev_block_time <
 	    CHTA_CHEETAH_TARGET_SPACING * 2) {
 		snprintf(wb->ntime, 9, "%08x", candidate);
@@ -966,6 +970,7 @@ static bool apply_storm_override(workbase_t *wb)
 		    wb->network_diff >= 1.0 &&
 		    wb->network_diff <= CHTA_STORM_MAX_DIFF) {
 			wb->storm_mode = true;
+			sdata->storm_ntime_roll++;
 			return true;
 		}
 	}
@@ -1021,10 +1026,9 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	}
 
 	/* CHTA storm/reset optimization: low-difficulty normal templates use
-	 * a 27-29 second future timestamp only when the v2.5 timestamp rules
-	 * predict normal difficulty for that candidate. */
+	 * a forward-rolling 31-34 second future timestamp. */
 	if (!ckp->proxy)
-		apply_storm_override(wb);
+		apply_storm_override(wb, sdata);
 
 	/* CHTA cheetah-mode override.
 	 *
@@ -6718,8 +6722,7 @@ static json_t *parse_submit(stratum_instance_t *client, json_t *json_msg,
 		goto out_submit;
 	}
 no_stale:
-	/* CHTA 30-second-future templates require exact nTime: forward
-	 * rolling would exceed the daemon's future boundary. */
+	/* CHTA forward-future templates require exact nTime. */
 	if (wb->future_ntime_mode) {
 		if (ntime32 != wb->ntime32) {
 			err = SE_NTIME_INVALID;
