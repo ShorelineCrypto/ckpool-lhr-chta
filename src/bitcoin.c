@@ -193,10 +193,15 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	gbt->diff = diff_from_target((uchar *)tmp);
 	{
 		double gbt_difficulty;
+		uchar nbits_bin[4] = {};
 
 		if (json_get_double(&gbt_difficulty, res_val, "difficulty") &&
 		    gbt_difficulty > 0)
 			gbt->diff = gbt_difficulty;
+		else {
+			hex2bin(nbits_bin, bits, 4);
+			gbt->diff = diff_from_nbits((char *)nbits_bin);
+		}
 	}
 	json_object_set_new_nocheck(gbt->json, "diff", json_real(gbt->diff));
 

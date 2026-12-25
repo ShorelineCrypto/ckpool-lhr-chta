@@ -6248,6 +6248,12 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 	}
 
 	double new_diff = normalize_pool_diff(optimal);
+	if (!cheetah_mode && network_diff > 0) {
+		double cap_diff = normalize_pool_diff_floor(network_diff);
+
+		if (new_diff > cap_diff)
+			new_diff = cap_diff;
+	}
 
 	if (fabs(client->diff - new_diff) < DIFF_EPSILON)
 		return;
