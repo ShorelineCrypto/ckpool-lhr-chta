@@ -224,7 +224,8 @@ struct txntable {
 #define CHTA_CHEETAH_NTIME_OFFSET 240
 #define CHTA_CHEETAH_MIN_AGE 210
 #define CHTA_STORM_MAX_DIFF 64.0
-#define CHTA_STORM_MIN_FUTURE 31
+#define CHTA_SPIKE_MIN_DIFF 1000000000.0
+#define CHTA_STORM_MIN_FUTURE 27
 #define CHTA_STORM_FUTURE_STEPS 4
 #define CHTA_CHEETAH_TARGET_SPACING 120
 
@@ -891,7 +892,14 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
  * value is never clamped; any sub-1 result marks a cheetah workbase. */
 static void wb_set_network_diff(workbase_t *wb)
 {
-	wb->network_diff = diff_from_nbits(wb->headerbin + 72);
+	double gbt_difficulty = 0;
+
+	if (wb->json &&
+	    json_get_double(&gbt_difficulty, wb->json, "difficulty") &&
+	    gbt_difficulty > 0)
+		wb->network_diff = gbt_difficulty;
+	else
+		wb->network_diff = diff_from_nbits(wb->headerbin + 72);
 	wb->cheetah_mode = (wb->network_diff > 0 && wb->network_diff < 1.0);
 }
 
@@ -908,20 +916,48 @@ static void chta_rebuild_header(workbase_t *wb)
 	hex2bin(wb->headerbin, header, 112);
 }
 
+static double chta_nbits_diff(const char *nbits)
+{
+	uchar nbits_bin[4] = {};
+
+	if (!nbits || strlen(nbits) != 8)
+		return 0;
+	hex2bin(nbits_bin, nbits, 4);
+	return diff_from_nbits((char *)nbits_bin);
+}
+
+static bool chta_is_spike_nbits(const char *nbits)
+{
+	double diff;
+
+	if (!safecmp(nbits, CHTA_SPIKE_NBITS_V25))
+		return true;
+
+	diff = chta_nbits_diff(nbits);
+	return diff >= CHTA_SPIKE_MIN_DIFF;
+}
+
 static bool chta_is_special_nbits(const char *nbits)
 {
+	double diff = chta_nbits_diff(nbits);
+
 	return !safecmp(nbits, CHTA_CHEETAH_NBITS_V25) ||
-	       !safecmp(nbits, CHTA_SPIKE_NBITS_V25);
+	       chta_is_spike_nbits(nbits) ||
+	       (diff > 0 && diff < 1.0);
 }
 
 static void chta_remove_spike_nbits(workbase_t *wb, sdata_t *sdata)
 {
-	if (safecmp(wb->nbit, CHTA_SPIKE_NBITS_V25))
+	double prev_diff;
+
+	if (!chta_is_spike_nbits(wb->nbit))
 		return;
 
+	prev_diff = chta_nbits_diff(wb->prev_block_bits);
 	if (wb->prev_block_bits[0] &&
 	    safecmp(wb->prev_block_bits, CHTA_CHEETAH_NBITS_V25) &&
-	    safecmp(wb->prev_block_bits, CHTA_SPIKE_NBITS_V25))
+	    !chta_is_spike_nbits(wb->prev_block_bits) &&
+	    prev_diff >= 1.0 && prev_diff <= CHTA_STORM_MAX_DIFF)
 		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
 			 "%s", wb->prev_block_bits);
 
@@ -948,9 +984,8 @@ static bool apply_storm_override(workbase_t *wb, sdata_t *sdata)
 	    !wb->prev_block_time || !wb->prev_grandparent_time)
 		return false;
 
-	/* Cycle storm templates through 31-34 seconds ahead. These values are
-	 * intentionally forward of the daemon's usual 30-second boundary, so
-	 * acceptance remains dependent on node/daemon timestamp validation. */
+	/* Cycle storm templates through 27-30 seconds ahead, staying inside
+	 * CHTA's daemon-adjusted-time +30 second acceptance boundary. */
 	future = CHTA_STORM_MIN_FUTURE +
 		 (sdata->storm_ntime_roll % CHTA_STORM_FUTURE_STEPS);
 	candidate = (uint32_t)((int64_t)now + future);

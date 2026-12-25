@@ -191,6 +191,13 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	hex2bin(hash_swap, target, 32);
 	bswap_256(tmp, hash_swap);
 	gbt->diff = diff_from_target((uchar *)tmp);
+	{
+		double gbt_difficulty;
+
+		if (json_get_double(&gbt_difficulty, res_val, "difficulty") &&
+		    gbt_difficulty > 0)
+			gbt->diff = gbt_difficulty;
+	}
 	json_object_set_new_nocheck(gbt->json, "diff", json_real(gbt->diff));
 
 	gbt->version = version;
