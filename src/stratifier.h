@@ -39,12 +39,16 @@ struct genwork {
 	double network_diff;
 	uint32_t version;
 	uint32_t curtime;
-	uint32_t prev_block_time; /* timestamp of the parent block (from getblock) */
-	uint32_t prev_grandparent_time; /* timestamp of the grandparent block */
+	uint32_t mintime;         /* GBT mintime: parent MTP + 1 */
+	time_t gbt_fetch_time;    /* local wall-clock time when GBT was fetched */
+	uint32_t prev_block_time; /* timestamp of the parent block (height - 1) */
+	uint32_t prev_grandparent_time; /* timestamp of the grandparent block (height - 2) */
+	uint32_t prev_ggparent_time;    /* timestamp of great-grandparent (height - 3, pow.cpp tmpindex) */
 	char prev_block_bits[12]; /* compact nBits of the parent block */
+	char normal_block_bits[12]; /* exact consensus normal nBits walked back per pow.cpp */
 	bool cheetah_mode;        /* true when using CHTA inflated ntime for 0.002 diff */
-	bool storm_mode;          /* true after applying a low-diff storm timestamp */
-	bool future_ntime_mode;   /* CHTA: miners must use the exact forward-future template nTime */
+	bool storm_mode;          /* true after applying a consensus-safe storm/normal timestamp */
+	bool future_ntime_mode;   /* CHTA: miners must use the exact template nTime (nBits depends on it) */
 	char prevhash[68];
 	char ntime[12];
 	uint32_t ntime32;
