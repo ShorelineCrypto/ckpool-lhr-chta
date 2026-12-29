@@ -10,6 +10,7 @@
 #include "config.h"
 
 #include <string.h>
+#include <strings.h>
 
 #include "ckpool.h"
 #include "libckpool.h"
@@ -191,13 +192,24 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	hex2bin(hash_swap, target, 32);
 	bswap_256(tmp, hash_swap);
 	gbt->diff = diff_from_target((uchar *)tmp);
+	{
+		uchar nbits_bin[4] = {};
+
+		hex2bin(nbits_bin, bits, 4);
+		gbt->diff = diff_from_nbits((char *)nbits_bin);
+	}
 	json_object_set_new_nocheck(gbt->json, "diff", json_real(gbt->diff));
 
 	gbt->version = version;
 
 	gbt->curtime = curtime;
-
-	snprintf(gbt->ntime, 9, "%08x", curtime);
+	gbt->mintime = (uint32_t)json_integer_value(json_object_get(res_val, "mintime"));
+	gbt->gbt_fetch_time = time(NULL);
+	/* Keep nTime paired with the exact bits cheetahcoind returned for curtime.
+	 * The stratifier selects the optimal consensus-valid (nTime, nBits) pair
+	 * using Cheetahcoin v2.5.0 GetNextWorkRequired rules; leaving curtime here
+	 * guarantees any fallback path remains 100% consensus-valid. */
+	snprintf(gbt->ntime, 9, "%08x", (uint32_t)curtime);
 	json_object_set_new_nocheck(gbt->json, "ntime", json_string_nocheck(gbt->ntime));
 	sscanf(gbt->ntime, "%x", &gbt->ntime32);
 
@@ -213,30 +225,78 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 
 	gbt->flags = strdup(flags);
 
-	/* CHTA: fetch the parent block's timestamp and nBits. The stratifier
-	 * uses prev_block_time to decide when an inflated ntime (parent+241)
-	 * legally unlocks the 0.0025 cheetah difficulty, and prev_block_bits
-	 * to learn the cheetah nBits value from observed easy blocks. */
+	/* CHTA v2.5.0: walk ancestor headers for exact GetNextWorkRequired() parity:
+	 * - height - 1 (parent):       prev_block_time, prev_block_bits
+	 * - height - 2 (grandparent):  prev_grandparent_time
+	 * - height - 3 (tmpindex):     prev_ggparent_time (pow.cpp pindexLast->pprev->pprev)
+	 * - normal_block_bits:         first ancestor whose height % 720 == 0 or
+	 *                              whose bits is neither nCheetah nor nSpike. */
 	{
-		char blk_req[320];
-		json_t *blk_val;
+		char walk_hash[80];
+		int step;
+		bool need_normal = (gbt->height % 720 != 0);
+		bool is_special_gbt = (!strcasecmp(bits, "1e01f3ff") ||
+				       !strcasecmp(bits, "1836f9bf"));
 
-		snprintf(blk_req, sizeof(blk_req),
-			 "{\"id\":\"ckpool\",\"method\":\"getblockheader\","
-			 "\"params\":[\"%s\"]}", previousblockhash);
-		blk_val = json_rpc_call(cs, blk_req);
-		if (blk_val) {
-			json_t *blk_res = json_object_get(blk_val, "result");
+		if (need_normal && !is_special_gbt) {
+			/* When GBT's bits is neither cheetah nor spike on a
+			 * non-retarget block, it already equals the exact
+			 * consensus normal_bits. */
+			snprintf(gbt->normal_block_bits, 9, "%s", bits);
+			need_normal = false;
+		}
 
-			if (blk_res) {
-				const char *pbits;
+		snprintf(walk_hash, sizeof(walk_hash), "%s", previousblockhash);
+		for (step = 0; step < 64 && walk_hash[0]; step++) {
+			char blk_req[320];
+			json_t *blk_val, *blk_res;
+			uint32_t btime;
+			int bheight;
+			const char *bbits, *prev_hash;
+			bool is_special;
 
-				gbt->prev_block_time = (uint32_t)json_integer_value(
-					json_object_get(blk_res, "time"));
-				pbits = json_string_value(json_object_get(blk_res, "bits"));
-				if (pbits)
-					snprintf(gbt->prev_block_bits, 9, "%s", pbits);
+			if (step >= 3 && !need_normal)
+				break;
+
+			snprintf(blk_req, sizeof(blk_req),
+				 "{\"id\":\"ckpool\",\"method\":\"getblockheader\","
+				 "\"params\":[\"%s\"]}", walk_hash);
+			blk_val = json_rpc_call(cs, blk_req);
+			if (!blk_val)
+				break;
+			blk_res = json_object_get(blk_val, "result");
+			if (!blk_res) {
+				json_decref(blk_val);
+				break;
 			}
+
+			btime = (uint32_t)json_integer_value(json_object_get(blk_res, "time"));
+			bheight = (int)json_integer_value(json_object_get(blk_res, "height"));
+			bbits = json_string_value(json_object_get(blk_res, "bits"));
+			prev_hash = json_string_value(json_object_get(blk_res, "previousblockhash"));
+			is_special = (bbits && (!strcasecmp(bbits, "1e01f3ff") ||
+						!strcasecmp(bbits, "1836f9bf")));
+
+			if (step == 0) {
+				gbt->prev_block_time = btime;
+				if (bbits)
+					snprintf(gbt->prev_block_bits, 9, "%s", bbits);
+			} else if (step == 1) {
+				gbt->prev_grandparent_time = btime;
+			} else if (step == 2) {
+				gbt->prev_ggparent_time = btime;
+			}
+
+			if (need_normal && bbits &&
+			    (!prev_hash || (bheight % 720 == 0) || !is_special)) {
+				snprintf(gbt->normal_block_bits, 9, "%s", bbits);
+				need_normal = false;
+			}
+
+			if (prev_hash)
+				snprintf(walk_hash, sizeof(walk_hash), "%s", prev_hash);
+			else
+				walk_hash[0] = '\0';
 			json_decref(blk_val);
 		}
 	}

@@ -218,6 +218,18 @@ struct txntable {
 	bool seen;
 };
 
+#define CHTA_CHEETAH_NBITS_V25 "1e01f3ff"
+#define CHTA_SPIKE_NBITS_V25 "1836f9bf"
+#define CHTA_NORMAL_NBITS_DEFAULT "1d00ffff"
+#define CHTA_V25_FORK_HEIGHT 5221830
+#define CHTA_RETARGET_INTERVAL 720
+#define CHTA_CHEETAH_NTIME_OFFSET 241 /* pow.cpp: nTime > parent + 240 (strictly greater) */
+#define CHTA_FUTURE_SAFETY_MARGIN 2   /* seconds below node's +30s limit for peer clock skew */
+#define CHTA_CHEETAH_MIN_AGE (CHTA_CHEETAH_NTIME_OFFSET - 30 + CHTA_FUTURE_SAFETY_MARGIN)
+#define CHTA_STORM_MAX_DIFF 64.0
+#define CHTA_SPIKE_MIN_DIFF 1000000000.0
+#define CHTA_CHEETAH_TARGET_SPACING 120
+
 #define ID_AUTH 0
 #define ID_WORKINFO 1
 #define ID_AGEWORKINFO 2
@@ -276,7 +288,9 @@ struct stratifier_data {
 	int session_id;
 	char lasthash[68];
 	char lastswaphash[68];
-	char cheetah_bits[12];     /* compact nBits of CHTA 0.0025 difficulty, learned from chain */
+	char cheetah_bits[12];     /* compact nBits of CHTA 0.002 difficulty, learned from chain */
+	char normal_bits[12];      /* last observed non-special CHTA nBits */
+	char cheetah_triggered_hash[68]; /* prevhash for which cheetahwatch last forced a refresh */
 
 	ckmsgq_t *updateq;	// Generator base work updates
 	ckmsgq_t *ssends;	// Stratum sends
@@ -592,6 +606,8 @@ static void generate_coinbase(ckpool_t *ckp, workbase_t *wb)
 
 static void stratum_broadcast_update(sdata_t *sdata, const workbase_t *wb, bool clean);
 static void stratum_broadcast_updates(sdata_t *sdata, bool clean);
+static void stratum_add_send(sdata_t *sdata, json_t *val, const int64_t client_id,
+			     const int msg_type);
 
 static void clear_userwb(sdata_t *sdata, int64_t id)
 {
@@ -875,12 +891,208 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
  * pool mode but unique to each subproxy in proxy mode */
 /* Derive network_diff from the nBits field in the block header.  The nBits
  * field sits at byte offset 72 of the 80-byte Bitcoin-family packed header.
- * CHTA legitimately uses sub-1 difficulties (0.0025 cheetah blocks) so the
+ * CHTA legitimately uses sub-1 difficulties (0.002 cheetah blocks) so the
  * value is never clamped; any sub-1 result marks a cheetah workbase. */
 static void wb_set_network_diff(workbase_t *wb)
 {
 	wb->network_diff = diff_from_nbits(wb->headerbin + 72);
 	wb->cheetah_mode = (wb->network_diff > 0 && wb->network_diff < 1.0);
+}
+
+static void chta_rebuild_header(workbase_t *wb)
+{
+	char header[270] = {};
+
+	snprintf(header, 270, "%s%s%s%s%s%s%s",
+		 wb->bbversion, wb->prevhash,
+		 "0000000000000000000000000000000000000000000000000000000000000000",
+		 wb->ntime, wb->nbit,
+		 "00000000", workpadding);
+	header[224] = 0;
+	hex2bin(wb->headerbin, header, 112);
+}
+
+static double chta_nbits_diff(const char *nbits)
+{
+	uchar nbits_bin[4] = {};
+
+	if (!nbits || strlen(nbits) != 8)
+		return 0;
+	hex2bin(nbits_bin, nbits, 4);
+	return diff_from_nbits((char *)nbits_bin);
+}
+
+static bool chta_is_spike_nbits(const char *nbits)
+{
+	double diff;
+
+	if (!safecmp(nbits, CHTA_SPIKE_NBITS_V25))
+		return true;
+
+	diff = chta_nbits_diff(nbits);
+	return diff >= CHTA_SPIKE_MIN_DIFF;
+}
+
+static bool chta_is_special_nbits(const char *nbits)
+{
+	double diff = chta_nbits_diff(nbits);
+
+	return !safecmp(nbits, CHTA_CHEETAH_NBITS_V25) ||
+	       chta_is_spike_nbits(nbits) ||
+	       (diff > 0 && diff < 1.0);
+}
+
+/* Exact mirror of Cheetahcoin v2.5.0 GetNextWorkRequired() (src/pow.cpp:35-120)
+ * for non-retarget heights > CHTA_V25_FORK_HEIGHT. */
+static const char *chta_expected_nbits(const workbase_t *wb, uint32_t candidate_ntime,
+				       const char *cheetah_bits, const char *normal_bits)
+{
+	int64_t dt = (int64_t)candidate_ntime - (int64_t)wb->prev_block_time;
+	int64_t abs_dt = dt < 0 ? -dt : dt;
+	uint32_t parent_height = (uint32_t)(wb->height - 1);
+	uint32_t mix = wb->prev_ggparent_time + candidate_ntime + parent_height;
+
+	if (dt > CHTA_CHEETAH_TARGET_SPACING * 2)
+		return cheetah_bits;
+	if (abs_dt > 80)
+		return normal_bits;
+	if (abs_dt > 60)
+		return (mix % 8 == 0) ? CHTA_SPIKE_NBITS_V25 : normal_bits;
+	if (abs_dt > 20)
+		return (mix % 4 == 0) ? CHTA_SPIKE_NBITS_V25 : normal_bits;
+	if (abs_dt > 1)
+		return (mix % 2 != 0) ? CHTA_SPIKE_NBITS_V25 : normal_bits;
+	return (mix % 4 != 0) ? CHTA_SPIKE_NBITS_V25 : normal_bits;
+}
+
+static int64_t chta_est_adjusted_now(const workbase_t *wb)
+{
+	time_t now = time(NULL);
+	int64_t elapsed = (wb->gbt_fetch_time && now > wb->gbt_fetch_time) ?
+			  (int64_t)(now - wb->gbt_fetch_time) : 0;
+
+	return (int64_t)wb->curtime + elapsed;
+}
+
+static bool chta_apply_work_ntime_bits(workbase_t *wb, uint32_t ntime, const char *nbits)
+{
+	snprintf(wb->ntime, 9, "%08x", ntime);
+	wb->ntime32 = ntime;
+	snprintf(wb->nbit, 9, "%s", nbits);
+	chta_rebuild_header(wb);
+	wb_set_network_diff(wb);
+	return true;
+}
+
+/* Select the best consensus-valid (nTime, nBits) pair for Cheetahcoin v2.5.0:
+ * 1. Never modify retarget blocks (height % 720 == 0).
+ * 2. When cheetah window is legally open (max_legal >= parent_time + 241),
+ *    switch immediately to nCheetah (diff 0.002).
+ * 3. Otherwise, search legal timestamps in [mintime, max_legal] outward from
+ *    estimated adjusted time (preferring earlier/safer timestamps on ties) to
+ *    find a timestamp whose exact GetNextWorkRequired() is normal_bits (no spike).
+ *    This eliminates bad-diffbits rejections and immediately escapes spike
+ *    windows during fast reset/storm blocks even when parent.nTime is +30s ahead. */
+static void chta_select_optimal_work(workbase_t *wb, sdata_t *sdata)
+{
+	const char *normal_bits;
+	int64_t est_now, max_legal, min_legal, cheetah_t, center, span, offset;
+	bool found = false;
+	uint32_t chosen = 0;
+
+	if (wb->height % CHTA_RETARGET_INTERVAL == 0)
+		return;
+	if (wb->height - 1 <= CHTA_V25_FORK_HEIGHT)
+		return;
+	if (!wb->prev_block_time || !wb->prev_ggparent_time || !wb->mintime)
+		return;
+
+	normal_bits = wb->normal_block_bits[0] ? wb->normal_block_bits : NULL;
+	if (!normal_bits)
+		return;
+
+	est_now = chta_est_adjusted_now(wb);
+	/* Guard against MTP being ahead of GetAdjustedTime(): only push past
+	 * curtime when curtime was not clamped to mintime. */
+	if (wb->curtime == wb->mintime)
+		max_legal = (int64_t)wb->curtime;
+	else
+		max_legal = est_now + 30 - CHTA_FUTURE_SAFETY_MARGIN;
+	min_legal = (int64_t)wb->mintime;
+	if (max_legal < min_legal)
+		return;
+
+	/* Priority 1: Cheetah mode (diff = 0.002) when strictly > parent + 240 */
+	cheetah_t = (int64_t)wb->prev_block_time + CHTA_CHEETAH_NTIME_OFFSET;
+	if (sdata->cheetah_bits[0] && cheetah_t >= min_legal && cheetah_t <= max_legal) {
+		chta_apply_work_ntime_bits(wb, (uint32_t)cheetah_t, sdata->cheetah_bits);
+		LOGDEBUG("CHTA cheetah override: ntime=%08x nbit=%s diff=%.6f "
+			 "(parent_time=%u est_now=%ld)",
+			 wb->ntime32, wb->nbit, wb->network_diff,
+			 wb->prev_block_time, (long)est_now);
+		return;
+	}
+
+	/* If current (ntime, nbit) is already non-spike and well inside bounds,
+	 * verify it matches consensus; if it's already valid, no need to touch it
+	 * unless it's a spike. */
+	if (!chta_is_spike_nbits(wb->nbit) &&
+	    (int64_t)wb->ntime32 >= min_legal &&
+	    (int64_t)wb->ntime32 <= max_legal &&
+	    !safecmp(wb->nbit, chta_expected_nbits(wb, wb->ntime32,
+						   sdata->cheetah_bits, normal_bits))) {
+		if (wb->network_diff >= 1.0 && wb->network_diff <= CHTA_STORM_MAX_DIFF)
+			wb->storm_mode = true;
+		return;
+	}
+
+	/* Priority 2: Find a consensus-valid non-spike timestamp closest to
+	 * estimated adjusted time (minimizes time-too-new orphan risk and
+	 * naturally steps backwards when parent.nTime is pushed ahead). */
+	center = est_now;
+	if (center < min_legal)
+		center = min_legal;
+	if (center > max_legal)
+		center = max_legal;
+
+	span = MAX(center - min_legal, max_legal - center);
+	for (offset = 0; offset <= span; offset++) {
+		int64_t cands[2] = { center - offset, center + offset };
+		int i, count = (offset == 0) ? 1 : 2;
+
+		for (i = 0; i < count; i++) {
+			int64_t c = cands[i];
+			const char *exp_bits;
+
+			if (c < min_legal || c > max_legal)
+				continue;
+			/* Stay strictly inside normal window (<= parent + 240) */
+			if (c >= cheetah_t)
+				continue;
+			exp_bits = chta_expected_nbits(wb, (uint32_t)c,
+						       sdata->cheetah_bits, normal_bits);
+			if (!safecmp(exp_bits, normal_bits)) {
+				chosen = (uint32_t)c;
+				found = true;
+				break;
+			}
+		}
+		if (found)
+			break;
+	}
+
+	if (found) {
+		bool was_spike = chta_is_spike_nbits(wb->nbit);
+
+		chta_apply_work_ntime_bits(wb, chosen, normal_bits);
+		if (wb->network_diff >= 1.0 && wb->network_diff <= CHTA_STORM_MAX_DIFF)
+			wb->storm_mode = true;
+		if (was_spike)
+			LOGWARNING("CHTA: escaped spike using consensus-valid nTime=%08x "
+				   "(dt=%lds) nBits=%s diff=%.4f",
+				   chosen, (long)((int64_t)chosen - (int64_t)wb->prev_block_time),
+				   wb->nbit, wb->network_diff);
+	}
 }
 
 static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_block)
@@ -895,26 +1107,16 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 	/* Stats network_diff is not protected by lock but is not a critical
 	 * value */
 	wb_set_network_diff(wb);
+	if (!ckp->proxy)
+		wb->future_ntime_mode = true;
 
-	/* CHTA cheetah-mode override.
-	 *
-	 * CHTA's randomSpike DAA grants 0.0025 difficulty (nCheetah) to any
-	 * block whose nTime exceeds its parent's nTime by >240s. Other miners
-	 * exploit this by setting nTime = parent_nTime + 241. The node caps
-	 * block timestamps at adjusted_time + 30s, so this is only legal once
-	 * real time has caught up to parent_nTime + ~211s.
-	 *
-	 * ckpool's GBT, using real curtime, almost never sees 0.0025 naturally
-	 * (the chain rarely stalls a full 240s), so we replicate the trick:
-	 * learn the cheetah nBits from observed easy blocks, then when the
-	 * parent is old enough, override nTime and nBit to mine an easy block. */
+	/* Learn cheetah nBits from observed easy blocks before selecting work. */
 	if (!ckp->proxy && wb->prev_block_bits[0]) {
 		uchar pbits_bin[4] = {};
 		double parent_diff;
 
 		hex2bin(pbits_bin, wb->prev_block_bits, 4);
 		parent_diff = diff_from_nbits((char *)pbits_bin);
-		/* Cache the cheetah nBits whenever the parent was an easy block */
 		if (parent_diff > 0 && parent_diff < 1.0 &&
 		    safecmp(sdata->cheetah_bits, wb->prev_block_bits)) {
 			snprintf(sdata->cheetah_bits, 9, "%s", wb->prev_block_bits);
@@ -923,37 +1125,14 @@ static void add_base(ckpool_t *ckp, sdata_t *sdata, workbase_t *wb, bool *new_bl
 		}
 	}
 
-	/* Apply the override when not already a cheetah workbase, we know the
-	 * cheetah nBits, and the parent is old enough that parent+241 is a
-	 * legal future timestamp. The node rejects nTime > adjusted_time + 30,
-	 * and nTime = parent+241, so the minimum legal delta is 211. We use 215
-	 * for a 4s safety margin (clock skew / ntime rolling) while still firing
-	 * earlier than competing cheetah miners who tend to wait until ~225. */
-	if (!ckp->proxy && !wb->cheetah_mode && sdata->cheetah_bits[0] &&
-	    wb->prev_block_time) {
-		time_t now = time(NULL);
-		uint32_t cheetah_ntime = wb->prev_block_time + 241;
+	if (!ckp->proxy)
+		chta_select_optimal_work(wb, sdata);
 
-		if (now >= (time_t)wb->prev_block_time + 215) {
-			char header[270] = {};
-
-			snprintf(wb->ntime, 9, "%08x", cheetah_ntime);
-			wb->ntime32 = cheetah_ntime;
-			snprintf(wb->nbit, 9, "%s", sdata->cheetah_bits);
-			snprintf(header, 270, "%s%s%s%s%s%s%s",
-				 wb->bbversion, wb->prevhash,
-				 "0000000000000000000000000000000000000000000000000000000000000000",
-				 wb->ntime, wb->nbit,
-				 "00000000", workpadding);
-			header[224] = 0;
-			hex2bin(wb->headerbin, header, 112);
-			wb_set_network_diff(wb); /* recomputes diff + sets cheetah_mode */
-			LOGDEBUG("CHTA cheetah override: ntime=%08x nbit=%s diff=%.6f "
-				 "(parent_time=%u now=%ld delta=%lds)",
-				 cheetah_ntime, wb->nbit, wb->network_diff,
-				 wb->prev_block_time, (long)now,
-				 (long)(now - (time_t)wb->prev_block_time));
-		}
+	if (!ckp->proxy && wb->network_diff >= 1.0 &&
+	    wb->network_diff <= CHTA_STORM_MAX_DIFF &&
+	    !chta_is_special_nbits(wb->nbit)) {
+		snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+			 "%s", wb->nbit);
 	}
 
 	stats->network_diff = wb->network_diff;
@@ -1447,14 +1626,88 @@ retry:
 
 	generate_coinbase(ckp, wb);
 
+	bool force_clean = false;
+	char prev_nbit[12] = {};
+	bool prev_cheetah = false;
+
+	ck_rlock(&sdata->workbase_lock);
+	if (sdata->current_workbase) {
+		snprintf(prev_nbit, sizeof(prev_nbit), "%s", sdata->current_workbase->nbit);
+		prev_cheetah = sdata->current_workbase->cheetah_mode;
+	}
+	ck_runlock(&sdata->workbase_lock);
+
 	add_base(ckp, sdata, wb, &new_block);
+
+	/* Force clean=true when switching difficulty regimes on the same tip
+	 * (e.g., entering 0.002 cheetah mode or escaping a 20G spike) so the
+	 * NewPac drops harder work immediately. */
+	if (!new_block && ((wb->cheetah_mode && !prev_cheetah) ||
+			   (prev_nbit[0] && safecmp(prev_nbit, wb->nbit))))
+		force_clean = true;
+
+	/* Immediately lower client difficulty when network_diff drops below a
+	 * miner's current stratum diff (e.g., reset from diff 64 -> diff 1).
+	 * Otherwise a 40 GH/s NewPac sitting at diff 9 silently discards ~89%
+	 * of valid diff=1 blocks before they ever leave cgminer. */
+	if (!ckp->proxy && !wb->cheetah_mode && wb->network_diff > 0) {
+		double eff_mindiff = normalize_pool_diff_ceil(ckp->mindiff);
+		double cap_diff = normalize_pool_diff_floor(wb->network_diff);
+		stratum_instance_t *client, *tmpc;
+		int64_t *ids = NULL;
+		int n_ids = 0, cap_ids = 0;
+		tv_t now_t;
+
+		if (cap_diff < eff_mindiff)
+			cap_diff = eff_mindiff;
+
+		tv_time(&now_t);
+		ck_rlock(&sdata->instance_lock);
+		HASH_ITER(hh, sdata->stratum_instances, client, tmpc) {
+			if (client->diff <= cap_diff + DIFF_EPSILON)
+				continue;
+			client->old_diff = client->diff;
+			client->diff = cap_diff;
+			client->ssdc = 0;
+			copy_tv(&client->ldc, &now_t);
+			client->diff_change_job_id = wb->id;
+			if (n_ids == cap_ids) {
+				int new_cap = cap_ids ? cap_ids * 2 : 16;
+				int64_t *new_ids = realloc(ids, new_cap * sizeof(*ids));
+
+				if (new_ids) {
+					ids = new_ids;
+					cap_ids = new_cap;
+				}
+			}
+			if (n_ids < cap_ids)
+				ids[n_ids++] = client->id;
+		}
+		ck_runlock(&sdata->instance_lock);
+
+		for (int ci = 0; ci < n_ids; ci++) {
+			json_t *diff_msg;
+
+			JSON_CPACK(diff_msg, "{s[f]soss}", "params", cap_diff,
+				   "id", json_null(),
+				   "method", "mining.set_difficulty");
+			stratum_add_send(sdata, diff_msg, ids[ci], SM_DIFF);
+		}
+		if (n_ids)
+			LOGINFO("CHTA: capped %d client(s) down to diff %.6g for net_diff %.4f",
+				n_ids, cap_diff, wb->network_diff);
+		free(ids);
+	}
 
 	if (new_block)
 		LOGNOTICE("Block hash changed to %s", sdata->lastswaphash);
+	else if (force_clean)
+		LOGNOTICE("CHTA: forcing clean notify on difficulty switch %s -> %s (diff %.4f)",
+			  prev_nbit, wb->nbit, wb->network_diff);
 	if (ckp->btcsolo)
-		stratum_broadcast_updates(sdata, new_block);
+		stratum_broadcast_updates(sdata, new_block || force_clean);
 	else
-		stratum_broadcast_update(sdata, wb, new_block);
+		stratum_broadcast_update(sdata, wb, new_block || force_clean);
 	ret = true;
 	LOGINFO("Broadcast updated stratum base");
 	/* Update transactions after stratum broadcast to not delay
@@ -1777,6 +2030,7 @@ static void add_node_base(ckpool_t *ckp, json_t *val, bool trusted, int64_t clie
 	sscanf(wb->ntime, "%x", &wb->ntime32);
 	json_strcpy(wb->bbversion, val, "bbversion");
 	json_strcpy(wb->nbit, val, "nbit");
+	wb->future_ntime_mode = true;
 	json_uint64cpy(&wb->coinbasevalue, val, "coinbasevalue");
 	json_intcpy(&wb->height, val, "height");
 	json_strdup(&wb->flags, val, "flags");
@@ -4572,17 +4826,24 @@ retry:
 
 	do {
 		time_t end_t;
+		int interval = ckp->update_interval;
 
 		end_t = time(NULL);
-		if (end_t - sdata->update_time >= ckp->update_interval) {
+		/* Safely inspect current_workbase under workbase_lock. */
+		ck_rlock(&sdata->workbase_lock);
+		if (sdata->current_workbase && sdata->current_workbase->storm_mode)
+			interval = MIN(interval, 5);
+		ck_runlock(&sdata->workbase_lock);
+
+		if (end_t - sdata->update_time >= interval) {
 			sdata->update_time = end_t;
 			if (!ckp->proxy) {
 				LOGDEBUG("%ds elapsed in strat_loop, updating gbt base",
-					 ckp->update_interval);
+					 interval);
 				update_base(sdata, GEN_NORMAL);
 			} else if (!ckp->passthrough) {
 				LOGDEBUG("%ds elapsed in strat_loop, pinging miners",
-					 ckp->update_interval);
+					 interval);
 				broadcast_ping(sdata);
 			}
 		}
@@ -4749,8 +5010,11 @@ static void *blockupdate(void *arg)
 	return NULL;
 }
 
-/* CHTA: poll GBT aggressively once block-age enters the 220-260s window so
- * we catch the 0.0025 cheetah difficulty the moment it opens. */
+/* CHTA: trigger a clean GEN_PRIORITY workbase refresh the instant the
+ * cheetah window (parent_time + 241 <= est_adjusted_now + 30 - safety) opens.
+ * Never mutates the live workbase in place: creating a fresh workbase avoids
+ * racing in-flight shares, preserves per-user coinb2 in btcsolo mode, and
+ * skips retarget blocks (height % 720 == 0). */
 static void *cheetahwatch(void *arg)
 {
 	ckpool_t *ckp = (ckpool_t *)arg;
@@ -4760,30 +5024,56 @@ static void *cheetahwatch(void *arg)
 	rename_proc("cheetahwatch");
 
 	while (42) {
-		uint32_t parent_time = 0;
+		uint32_t parent_time = 0, mintime = 0, curtime = 0;
+		time_t fetch_time = 0;
+		int height = 0;
 		bool already_cheetah = false;
-		time_t now = time(NULL);
-		long age = 0;
+		char prevhash[68] = {};
+		int64_t est_now, age = 0;
 
 		ck_rlock(&sdata->workbase_lock);
 		if (sdata->current_workbase) {
-			parent_time = sdata->current_workbase->prev_block_time;
-			already_cheetah = sdata->current_workbase->cheetah_mode;
+			const workbase_t *wb = sdata->current_workbase;
+
+			parent_time = wb->prev_block_time;
+			mintime = wb->mintime;
+			curtime = wb->curtime;
+			fetch_time = wb->gbt_fetch_time;
+			height = wb->height;
+			already_cheetah = wb->cheetah_mode;
+			memcpy(prevhash, wb->prevhash, sizeof(prevhash));
 		}
 		ck_runlock(&sdata->workbase_lock);
 
-		if (parent_time)
-			age = (long)now - (long)parent_time;
+		if (parent_time && curtime) {
+			time_t now = time(NULL);
+			int64_t elapsed = (fetch_time && now > fetch_time) ?
+					  (int64_t)(now - fetch_time) : 0;
 
-		/* The override becomes legal at age >= 215 (see add_base). Poll
-		 * GBT every second from age 209 so we apply and push the cheetah
-		 * workbase to miners the instant it's legal. */
-		if (!ckp->proxy && !already_cheetah && parent_time && age >= 209) {
-			LOGDEBUG("Cheetahwatch: parent age %lds, aggressive GBT poll", age);
-			update_base(sdata, GEN_NORMAL);
-			cksleep_ms(1000);
+			est_now = (int64_t)curtime + elapsed;
+			age = est_now - (int64_t)parent_time;
+		}
+
+		if (!ckp->proxy && !already_cheetah && parent_time && curtime &&
+		    (curtime != mintime) &&
+		    (height % CHTA_RETARGET_INTERVAL != 0) &&
+		    (height - 1 > CHTA_V25_FORK_HEIGHT) &&
+		    age >= CHTA_CHEETAH_MIN_AGE) {
+			if (safecmp(sdata->cheetah_triggered_hash, prevhash)) {
+				snprintf(sdata->cheetah_triggered_hash,
+					 sizeof(sdata->cheetah_triggered_hash),
+					 "%s", prevhash);
+				LOGNOTICE("CHTA cheetah window open at est age %lds "
+					  "(height=%d), requesting priority refresh",
+					  (long)age, height);
+				update_base(sdata, GEN_PRIORITY);
+			}
+			cksleep_ms(250);
+		} else if (!ckp->proxy && !already_cheetah && parent_time &&
+			   age >= CHTA_CHEETAH_MIN_AGE - 2) {
+			cksleep_ms(250);
 		} else {
-			cksleep_ms(2000);
+			cksleep_ms(1000);
 		}
 	}
 	return NULL;
@@ -6014,7 +6304,7 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 
 	/* Optimal rate product is 1.0 (≈1 share/sec), allow some hysteresis.
 	 * CHTA uses a faster share cadence than stock (3.33s) so that when a
-	 * cheetah window opens, a miner's next share — which wins the 0.0025
+	 * cheetah window opens, a miner's next share — which wins the 0.002
 	 * block — lands within ~1s instead of up to ~3s, improving the race. */
 	if (drr > 0.5 && drr < 1.33)
 		return;
@@ -6042,7 +6332,7 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 		optimal = MIN(optimal, normalize_pool_diff_floor(ckp->maxdiff));
 
 	/* Set to lower of optimal and network_diff, but skip the cap in cheetah
-	 * mode: 0.0025 network_diff would otherwise force miners to submit at
+	 * mode: 0.002 network_diff would otherwise force miners to submit at
 	 * an absurd rate; their hashrate-derived optimal is the right limit. */
 	if (!cheetah_mode)
 		optimal = MIN(optimal, network_diff);
@@ -6065,6 +6355,12 @@ static void add_submit(ckpool_t *ckp, stratum_instance_t *client, const double d
 	}
 
 	double new_diff = normalize_pool_diff(optimal);
+	if (!cheetah_mode && network_diff > 0) {
+		double cap_diff = normalize_pool_diff_floor(network_diff);
+
+		if (new_diff > cap_diff)
+			new_diff = cap_diff;
+	}
 
 	if (fabs(client->diff - new_diff) < DIFF_EPSILON)
 		return;
@@ -6574,8 +6870,14 @@ static json_t *parse_submit(stratum_instance_t *client, json_t *json_msg,
 		goto out_submit;
 	}
 no_stale:
-	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
+	/* CHTA forward-future templates require exact nTime. */
+	if (wb->future_ntime_mode) {
+		if (ntime32 != wb->ntime32) {
+			err = SE_NTIME_INVALID;
+			*err_val = JSON_ERR(err);
+			goto out_put;
+		}
+	} else if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
 		err = SE_NTIME_INVALID;
 		*err_val = JSON_ERR(err);
 		goto out_put;
@@ -9245,10 +9547,13 @@ void *stratifier(void *arg)
 	sdata->verbose = true;
 
 	/* CHTA: seed the cheetah nBits with the known constant for the current
-	 * fork era (nCheetah = powLimit * 400 = diff 0.0025). The cache lets the
+	 * fork era (nCheetah = powLimit * 500 = diff 0.002). The cache lets the
 	 * override fire even before we observe a cheetah block as a GBT parent;
 	 * the learning logic in add_base updates it if the chain ever changes. */
-	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits), "1e018fff");
+	snprintf(sdata->cheetah_bits, sizeof(sdata->cheetah_bits),
+		 CHTA_CHEETAH_NBITS_V25);
+	snprintf(sdata->normal_bits, sizeof(sdata->normal_bits),
+		 CHTA_NORMAL_NBITS_DEFAULT);
 
 	/* Wait for the generator to have something for us */
 	while (!ckp->proxy && !ckp->generator_ready)

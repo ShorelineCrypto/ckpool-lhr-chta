@@ -19,7 +19,7 @@
  *
  * NETWORK DIFFICULTY: protocol threshold for valid blocks.
  *   - Extracted from block header nBits, used RAW (unclamped).
- *   - CHTA legitimately mines sub-1.0 difficulty (cheetah blocks at 0.0025),
+ *   - CHTA legitimately mines sub-1.0 difficulty (cheetah blocks at 0.002),
  *     so there is NO floor. The old allow_low_diff clamp-to-1.0 was removed
  *     for this fork; forks without cheetah mode may still clamp.
  *   - Not a constraint on worker_diff, they're independent
@@ -33,7 +33,7 @@
  * FINAL RULE for worker_diff:
  * pool_mindiff <= final_diff <= pool_maxdiff
  * The network_diff cap (final = MIN(optimal, network_diff)) applies in normal
- * mode but is SKIPPED in cheetah mode, where 0.0025 would otherwise force an
+ * mode but is SKIPPED in cheetah mode, where 0.002 would otherwise force an
  * absurd submission rate — the hashrate-derived optimal is the right limit.
  *
  * TEST SCENARIOS:
@@ -81,7 +81,7 @@ static double calculate_optimal_diff(double hashrate)
  *
  * DISABLED for the CHTA fork: this validates the old allow_low_diff clamp
  * (network_diff < 1.0 -> 1.0), which was removed here because CHTA legitimately
- * mines sub-1.0 cheetah blocks (0.0025). Asserting 0.5 -> 1.0 is the inverse of
+ * mines sub-1.0 cheetah blocks (0.002). Asserting 0.5 -> 1.0 is the inverse of
  * current behavior. Kept under #if 0 because it remains valid for forks that
  * retain the allow_low_diff floor (e.g. non-cheetah ckpool-lhr variants). */
 #if 0
@@ -152,8 +152,8 @@ static void test_optimal_capped_by_network_diff(void)
 		{ "Mid ASIC (100 GH/s), testnet (100000)", 100000000000.0, 100000.0, false, false },
 
 		/* Cheetah window: cap is SKIPPED even though optimal >> network_diff,
-		 * so the miner keeps its hashrate-derived diff instead of 0.0025. */
-		{ "ASIC in cheetah window (net 0.0025)", 100000000000000.0, 0.0025, true, false },
+		 * so the miner keeps its hashrate-derived diff instead of 0.002. */
+		{ "ASIC in cheetah window (net 0.002)", 100000000000000.0, 0.002, true, false },
 	};
 
 	for (int i = 0; i < (int)(sizeof(scenarios) / sizeof(scenarios[0])); i++) {
@@ -284,7 +284,7 @@ static void test_all_constraints_compose(void)
 
 		/* Cheetah-range network diff with tiny hashrate */
 		{
-			"Cheetah-range net diff (0.0025-scale)",
+			"Cheetah-range net diff (0.002-scale)",
 			1.0,  /* 1 H/s theoretical */
 			0.01,
 			0.001,

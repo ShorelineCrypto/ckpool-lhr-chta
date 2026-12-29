@@ -178,7 +178,7 @@ Reward sent directly to miner's address.
 
 ## Quick Start
 
-> This software requires a Cheetahcoin node running. Tested with [Cheetahcoin](https://github.com/ShorelineCrypto/cheetahcoin) v2.4.0.
+> This software requires a Cheetahcoin node running. Tested with [Cheetahcoin](https://github.com/ShorelineCrypto/cheetahcoin) v2.5.0.
 
 #### 1. Configure Cheetahcoin Daemon
 
