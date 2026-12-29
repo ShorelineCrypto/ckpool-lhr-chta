@@ -1817,7 +1817,7 @@ int main(int argc, char **argv)
 	if (!ckp.btcaddress && !ckp.btcsolo && !ckp.proxy)
 		quit(0, "Non-solo mining must have a chtaaddress in config, aborting!");
 	if (!ckp.blockpoll)
-		ckp.blockpoll = 5000; /* CHTA ~2min blocks; 5s poll catches new block within ~4% of block time */
+		ckp.blockpoll = 250; /* CHTA: fast poll catches reset/storm blocks even without ZMQ */
 	if (!ckp.nonce1length)
 		ckp.nonce1length = 4;
 	else if (ckp.nonce1length < 2 || ckp.nonce1length > 8)
